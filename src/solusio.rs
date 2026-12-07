@@ -1,6 +1,9 @@
 //! SolusIO / SolusVM 2 (REST API v1, Bearer token). Written against the
 //! public API docs; covered by in-process mock servers only, not exercised
 //! against a live cluster.
+//!
+//! Client SSO (`sso_url`): optional `sso_url` template, else
+//! `POST /api/v1/users/{id}/tokens` (`is_one_time`) → `/auth/by_token/{token}`.
 use pelty_provisioning::http::{call, Method};
 use pelty_provisioning::util::{gen_password, gone_ok, hostname, new_password};
 use pelty_provisioning::{
@@ -82,6 +85,38 @@ async fn act(server: &ServerConn, svc: &ServiceCtx, verb: &str) -> ProvisionResu
     .map(|_| ())
 }
 
+fn panel_user_id(svc: &ServiceCtx) -> ProvisionResult<u64> {
+    svc.module_data
+        .get("user_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .ok_or_else(|| ProvisionError::Config("panel user not linked".into()))
+}
+
+/// One-time SolusVM 2 user-area login: create token, open `/auth/by_token/…`.
+async fn one_time_login_url(server: &ServerConn, svc: &ServiceCtx) -> ProvisionResult<String> {
+    let uid = panel_user_id(svc)?;
+    let r = call(
+        server,
+        Method::POST,
+        &format!("/api/v1/users/{uid}/tokens"),
+        J,
+        Some(&json!({ "is_one_time": true })),
+    )
+    .await?;
+    let tok = r
+        .pointer("/data/access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProvisionError::Transient("SolusIO returned no access token".into()))?;
+    Ok(format!(
+        "{}/auth/by_token/{}",
+        server.base_url.trim_end_matches('/'),
+        enc(tok)
+    ))
+}
+
 impl ProvisioningModule for SolusIo {
     fn info(&self) -> ModuleInfo {
         ModuleInfo {
@@ -97,7 +132,7 @@ impl ProvisioningModule for SolusIo {
         }
     }
     fn custom_actions(&self) -> &'static [&'static str] {
-        &["start", "stop", "restart", "change_password"]
+        &["start", "stop", "restart", "change_password", "login"]
     }
     fn test_connection<'a>(&'a self, server: &'a ServerConn) -> BoxFuture<'a, ProvisionResult<()>> {
         Box::pin(async move {
@@ -208,8 +243,26 @@ impl ProvisioningModule for SolusIo {
                     .await?;
                     Ok(json!({ "password": pw }))
                 }
+                "login" => {
+                    let url = one_time_login_url(server, svc).await?;
+                    Ok(json!({ "url": url }))
+                }
                 _ => Err(ProvisionError::Config(format!("unknown action {action}"))),
             }
+        })
+    }
+
+    fn sso_url<'a>(
+        &'a self,
+        server: &'a ServerConn,
+        svc: &'a ServiceCtx,
+        token: &'a str,
+    ) -> BoxFuture<'a, ProvisionResult<Option<String>>> {
+        Box::pin(async move {
+            if let Some(u) = pelty_provisioning::sso::template_url(server, svc, token) {
+                return Ok(Some(u));
+            }
+            Ok(Some(one_time_login_url(server, svc).await?))
         })
     }
 }
